@@ -24,6 +24,7 @@ URL_RE = re.compile(r'https?://[^\s<>"\u200b]+', re.I)
 IG = {'instagram.com', 'www.instagram.com', 'm.instagram.com'}
 TT = {'tiktok.com', 'www.tiktok.com', 'm.tiktok.com'}
 SHORT = {'vm.tiktok.com', 'vt.tiktok.com'}
+X_HOSTS = {'x.com', 'www.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'}
 
 
 class RelayError(Exception):
@@ -46,6 +47,9 @@ def normalize_url(raw):
             host = 'www.tiktok.com'
         elif host in SHORT and re.fullmatch(r'/[A-Za-z0-9_-]+/?', path):
             pass
+        elif host in X_HOSTS and re.fullmatch(r'/(?:[A-Za-z0-9_]{1,15}|i/web)/status/[0-9]+(?:/video/[1-9][0-9]*)?/?', path):
+            host = 'x.com'
+            path = path.lower()
         else:
             return None
         return urlunsplit(('https', host, path.rstrip('/') + '/', '', ''))
@@ -177,7 +181,14 @@ class Telegram:
         await self.call('sendMessage', {**self.reply_data(message), 'text': text, 'disable_notification': 'true'})
 
     async def video(self, message, path, url, part=None):
-        data = {**self.reply_data(message), 'supports_streaming': 'true', 'disable_notification': 'true', 'caption': 'Instagram' if 'instagram.com' in urlsplit(url).hostname else 'TikTok'}
+        host = urlsplit(url).hostname
+        if host in IG:
+            caption = 'Instagram'
+        elif host in X_HOSTS:
+            caption = 'X'
+        else:
+            caption = 'TikTok'
+        data = {**self.reply_data(message), 'supports_streaming': 'true', 'disable_notification': 'true', 'caption': caption}
         if part is not None:
             data['caption'] += f' · {part}'
         with path.open('rb') as f:

@@ -17,6 +17,17 @@ class Links(unittest.TestCase):
     def test_tiktok(self):
         self.assertEqual(bot.extract_links({'text': 'https://vm.tiktok.com/Z123/ https://www.tiktok.com/@abc/video/123?x=1'}), ['https://vm.tiktok.com/Z123/', 'https://www.tiktok.com/@abc/video/123/'])
 
+    def test_x_status_and_twitter_alias(self):
+        expected = 'https://x.com/stankuslee/status/2128644114338226415/'
+        self.assertEqual(bot.extract_links({'text': (
+            'https://x.com/Stankuslee/status/2128644114338226415?s=20 '
+            'https://mobile.twitter.com/stankuslee/status/2128644114338226415'
+        )}), [expected])
+        self.assertEqual(bot.normalize_url('https://x.com/i/web/status/123'), 'https://x.com/i/web/status/123/')
+        self.assertEqual(bot.normalize_url('https://x.com/example/status/123/video/2'), 'https://x.com/example/status/123/video/2/')
+        self.assertIsNone(bot.normalize_url('https://x.com/stankuslee'))
+        self.assertIsNone(bot.normalize_url('https://x.com.example/stankuslee/status/123'))
+
     def test_reject(self):
         for u in ('https://instagram.com.evil.test/reel/abc', 'https://instagram.com@evil.test/reel/abc', 'http://127.0.0.1/video', 'https://instagram.com:8080/reel/abc', 'https://instagram.com/accounts/login/', 'https://www.tiktok.com/redirect?url=bad'):
             self.assertIsNone(bot.normalize_url(u))
@@ -102,13 +113,14 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(b'"message_id": 77', data)
             self.assertIn(b'name="message_thread_id"', data)
             self.assertIn(b'name="video"; filename="video.mp4"', data)
+            self.assertIn(b'name="caption"\r\n\r\nX\r\n', data)
             self.assertIn(b'fake-video', data)
             return httpx.Response(200, json={'ok':True,'result':{}})
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             api = bot.Telegram('123:fake', client)
             with tempfile.TemporaryDirectory() as d:
                 p = Path(d)/'test.mp4'; p.write_bytes(b'fake-video')
-                await api.video(self.message(is_topic_message=True,message_thread_id=9),p,'https://vm.tiktok.com/Abc/')
+                await api.video(self.message(is_topic_message=True,message_thread_id=9),p,'https://x.com/example/status/123/')
 
 
 class Media(unittest.TestCase):
