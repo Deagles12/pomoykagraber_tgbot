@@ -1,0 +1,17 @@
+services:
+  bot:
+    build:
+      context: .
+      args:
+        RELAY_UID: "${RELAY_UID:-1000}"
+    volumes:
+      - type: bind
+        source: ./.env
+        target: /app/.env
+        read_only: true
+        bind:
+          create_host_path: false
+    restart: unless-stopped
+    init: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
