@@ -17,6 +17,35 @@ class Links(unittest.TestCase):
     def test_tiktok(self):
         self.assertEqual(bot.extract_links({'text': 'https://vm.tiktok.com/Z123/ https://www.tiktok.com/@abc/video/123?x=1'}), ['https://vm.tiktok.com/Z123/', 'https://www.tiktok.com/@abc/video/123/'])
 
+    def test_instagram_share_link(self):
+        url = 'https://www.instagram.com/share/BAbPvxzcrB'
+        self.assertEqual(bot.extract_links({'text': url + '?igsh=tracking'}), [url + '/'])
+        self.assertIsNone(bot.normalize_url('https://instagram.com.example/share/BAbPvxzcrB'))
+
+    def test_instagram_share_redirect(self):
+        url = 'https://www.instagram.com/share/BAbPvxzcrB/'
+        requested = []
+
+        def redirect(request):
+            requested.append(str(request.url))
+            return httpx.Response(302, headers={'Location': '/reel/Dgd6RaBRCJh/?igsh=tracking'})
+
+        with httpx.Client(transport=httpx.MockTransport(redirect)) as client:
+            self.assertEqual(bot.resolve_instagram_share(url, client), 'https://www.instagram.com/reel/Dgd6RaBRCJh/')
+        self.assertEqual(requested, [url])
+
+    def test_instagram_share_cannot_redirect_to_other_hosts(self):
+        requested = []
+
+        def redirect(request):
+            requested.append(request.url.host)
+            return httpx.Response(302, headers={'Location': 'https://example.com/reel/123/'})
+
+        with httpx.Client(transport=httpx.MockTransport(redirect)) as client:
+            with self.assertRaises(bot.RelayError):
+                bot.resolve_instagram_share('https://www.instagram.com/share/BAbPvxzcrB/', client)
+        self.assertEqual(requested, ['www.instagram.com'])
+
     def test_x_status_and_twitter_alias(self):
         expected = 'https://x.com/stankuslee/status/2128644114338226415/'
         self.assertEqual(bot.extract_links({'text': (

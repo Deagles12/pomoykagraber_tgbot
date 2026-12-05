@@ -22,6 +22,7 @@ MAX_TRANSCODE_DURATION = 5 * 60
 MAX_SOURCE_BYTES = 180_000_000
 URL_RE = re.compile(r'https?://[^\s<>"\u200b]+', re.I)
 IG = {'instagram.com', 'www.instagram.com', 'm.instagram.com'}
+IG_SHARE_PATH = re.compile(r'/share/(?:(?:reel|p)/)?[A-Za-z0-9_-]+/?')
 TT = {'tiktok.com', 'www.tiktok.com', 'm.tiktok.com'}
 SHORT = {'vm.tiktok.com', 'vt.tiktok.com'}
 X_HOSTS = {'x.com', 'www.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'}
@@ -41,7 +42,7 @@ def normalize_url(raw):
         if p.scheme not in ('https', 'http') or p.username or p.password or p.port is not None:
             return None
         path = p.path
-        if host in IG and re.fullmatch(r'/(?:reel|reels|p|tv)/[A-Za-z0-9_-]+/?', path):
+        if host in IG and (re.fullmatch(r'/(?:reel|reels|p|tv)/[A-Za-z0-9_-]+/?', path) or IG_SHARE_PATH.fullmatch(path)):
             host = 'www.instagram.com'
         elif host in TT and (re.fullmatch(r'/@[A-Za-z0-9_.-]+/video/\d+/?', path) or re.fullmatch(r'/t/[A-Za-z0-9_-]+/?', path)):
             host = 'www.tiktok.com'
@@ -140,9 +141,30 @@ def prepare_video(source, folder):
     raise RelayError('Відео завелике навіть після стиснення.')
 
 
+def resolve_instagram_share(url, client):
+    error = 'Не вдалося відкрити коротке посилання Instagram. Спробуйте пряме посилання на допис або Reel.'
+    try:
+        for _ in range(4):
+            with client.stream('GET', url, follow_redirects=False) as response:
+                redirect = response.next_request
+            if redirect is None or redirect.url.scheme != 'https' or redirect.url.host not in IG:
+                break
+            url = normalize_url(str(redirect.url))
+            if url is None:
+                break
+            if not IG_SHARE_PATH.fullmatch(urlsplit(url).path):
+                return url
+    except httpx.HTTPError as exc:
+        raise RelayError(error) from exc
+    raise RelayError(error)
+
+
 def download(url, folder):
     if normalize_url(url) != url:
         raise RelayError('Непідтримуване посилання.')
+    if urlsplit(url).hostname in IG and IG_SHARE_PATH.fullmatch(urlsplit(url).path):
+        with httpx.Client(timeout=10, trust_env=False) as client:
+            url = resolve_instagram_share(url, client)
     args = [sys.executable, '-m', 'yt_dlp', '--ignore-config', '--no-playlist', '--playlist-items', '1', '--no-progress', '--no-warnings', '--no-cache-dir', '--socket-timeout', '20', '--retries', '1', '--fragment-retries', '1', '--max-filesize', str(MAX_SOURCE_BYTES), '--match-filter', f'duration <=? {MAX_DURATION}', '-f', 'bv*[height<=1280]+ba/b[height<=1280]/b', '--merge-output-format', 'mp4', '-o', str(folder / 'source.%(ext)s'), '--', url]
     try:
         run(args, 180)
