@@ -55,6 +55,30 @@ UID власника `.env` має бути ненульовим. Compose пер
 
 Без Docker: встановіть python3, python3-venv, ffmpeg; створіть `python3 -m venv .venv`; виконайте `.venv/bin/python -m pip install -r requirements.txt` і `.venv/bin/python bot.py`.
 
+## 4. Proxmox без білої IP
+
+Бот сам підключається до Telegram через long polling. VM потрібен вихід в інтернет до Telegram і сайтів із відео. Домен, webhook, тунель і переадресація портів не потрібні.
+
+1. Створіть Debian VM із доступом до інтернету. Для старту можна виділити 2 vCPU, 2 ГБ RAM і 16 ГБ диска. У Proxmox увімкніть **Options → Start at boot**.
+2. Встановіть у VM Git, Docker Engine і Docker Compose. Перевірте `docker compose version` і `docker info` від звичайного користувача з доступом до Docker.
+3. Додайте SSH-ключ користувача до GitHub із доступом до приватного репозиторію та клонуйте його:
+
+   ```bash
+   git clone git@github.com:Deagles12/pomoykagraber_tgbot.git
+   cd pomoykagraber_tgbot
+   ```
+
+4. Виконайте команди з розділу [Linux / Docker Compose](#3-linux--docker-compose-цілодобова-робота). Впишіть `BOT_TOKEN` у локальний `.env` і залиште `ALLOWED_CHAT_IDS=` порожнім для першого запуску. Якщо той самий бот уже працює на іншому хості, зупиніть попередній екземпляр перед запуском у VM.
+5. Вимкніть privacy mode за інструкцією в розділі [Налаштування Telegram](#1-налаштування-telegram). Надішліть у групі `/chatid@ІМʼЯ_БОТА`, впишіть отриманий ID у `ALLOWED_CHAT_IDS` і застосуйте зміни:
+
+   ```bash
+   docker compose up -d --force-recreate
+   docker compose ps
+   docker compose logs --tail=50 bot
+   ```
+
+6. Надішліть публічне посилання на TikTok або Instagram Reel у дозволену групу. Бот має відповісти відео на повідомлення з посиланням. Compose використовує `restart: unless-stopped`, тож бот запуститься після перезавантаження VM, якщо його раніше не зупинили вручну.
+
 ## Технічне завдання / специфікація
 
 - Long polling через офіційний Telegram Bot API, без відкритих портів, webhook чи платного API.
