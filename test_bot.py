@@ -18,20 +18,20 @@ class Links(unittest.TestCase):
         self.assertEqual(bot.extract_links({'text': 'https://vm.tiktok.com/Z123/ https://www.tiktok.com/@abc/video/123?x=1'}), ['https://vm.tiktok.com/Z123/', 'https://www.tiktok.com/@abc/video/123/'])
 
     def test_instagram_share_link(self):
-        url = 'https://www.instagram.com/share/BAbPvxzcrB'
+        url = 'https://www.instagram.com/share/DemoKey'
         self.assertEqual(bot.extract_links({'text': url + '?igsh=tracking'}), [url + '/'])
-        self.assertIsNone(bot.normalize_url('https://instagram.com.example/share/BAbPvxzcrB'))
+        self.assertIsNone(bot.normalize_url('https://instagram.com.example/share/DemoKey'))
 
     def test_instagram_share_redirect(self):
-        url = 'https://www.instagram.com/share/BAbPvxzcrB/'
+        url = 'https://www.instagram.com/share/DemoKey/'
         requested = []
 
         def redirect(request):
             requested.append(str(request.url))
-            return httpx.Response(302, headers={'Location': '/reel/Dgd6RaBRCJh/?igsh=tracking'})
+            return httpx.Response(302, headers={'Location': '/reel/DemoPost/?igsh=tracking'})
 
         with httpx.Client(transport=httpx.MockTransport(redirect)) as client:
-            self.assertEqual(bot.resolve_instagram_share(url, client), 'https://www.instagram.com/reel/Dgd6RaBRCJh/')
+            self.assertEqual(bot.resolve_instagram_share(url, client), 'https://www.instagram.com/reel/DemoPost/')
         self.assertEqual(requested, [url])
 
     def test_instagram_share_cannot_redirect_to_other_hosts(self):
@@ -43,19 +43,19 @@ class Links(unittest.TestCase):
 
         with httpx.Client(transport=httpx.MockTransport(redirect)) as client:
             with self.assertRaises(bot.RelayError):
-                bot.resolve_instagram_share('https://www.instagram.com/share/BAbPvxzcrB/', client)
+                bot.resolve_instagram_share('https://www.instagram.com/share/DemoKey/', client)
         self.assertEqual(requested, ['www.instagram.com'])
 
     def test_x_status_and_twitter_alias(self):
-        expected = 'https://x.com/stankuslee/status/2128644114338226415/'
+        expected = 'https://x.com/demo/status/123/'
         self.assertEqual(bot.extract_links({'text': (
-            'https://x.com/Stankuslee/status/2128644114338226415?s=20 '
-            'https://mobile.twitter.com/stankuslee/status/2128644114338226415'
+            'https://x.com/Demo/status/123?s=20 '
+            'https://mobile.twitter.com/demo/status/123'
         )}), [expected])
         self.assertEqual(bot.normalize_url('https://x.com/i/web/status/123'), 'https://x.com/i/web/status/123/')
         self.assertEqual(bot.normalize_url('https://x.com/example/status/123/video/2'), 'https://x.com/example/status/123/video/2/')
-        self.assertIsNone(bot.normalize_url('https://x.com/stankuslee'))
-        self.assertIsNone(bot.normalize_url('https://x.com.example/stankuslee/status/123'))
+        self.assertIsNone(bot.normalize_url('https://x.com/demo'))
+        self.assertIsNone(bot.normalize_url('https://x.com.example/demo/status/123'))
 
     def test_reject(self):
         for u in ('https://instagram.com.evil.test/reel/abc', 'https://instagram.com@evil.test/reel/abc', 'http://127.0.0.1/video', 'https://instagram.com:8080/reel/abc', 'https://instagram.com/accounts/login/', 'https://www.tiktok.com/redirect?url=bad'):

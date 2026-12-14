@@ -8,6 +8,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections import OrderedDict
+from time import monotonic
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -34,12 +36,14 @@ class RelayError(Exception):
 
 def normalize_url(raw):
     try:
+        if not isinstance(raw, str) or len(raw) > 2048 or re.search(r'[\x00-\x20\x7f\\]', raw):
+            return None
         raw = raw.rstrip('.,;:!?)]}')
         if '://' not in raw:
             raw = 'https://' + raw
         p = urlsplit(raw)
         host = (p.hostname or '').lower()
-        if p.scheme not in ('https', 'http') or p.username or p.password or p.port is not None:
+        if p.scheme not in ('https', 'http') or p.netloc.lower() != host:
             return None
         path = p.path
         if host in IG and (re.fullmatch(r'/(?:reel|reels|p|tv)/[A-Za-z0-9_-]+/?', path) or IG_SHARE_PATH.fullmatch(path)):
@@ -76,14 +80,16 @@ def extract_links(message):
 
 def run(args, timeout):
     try:
-        return subprocess.run(args, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=timeout, check=True).stdout
+        output = subprocess.PIPE if args[0] == 'ffprobe' else subprocess.DEVNULL
+        return subprocess.run(args, stdout=output, stderr=subprocess.DEVNULL, text=True,
+                              encoding='utf-8', errors='replace', timeout=timeout, check=True).stdout
     except (subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError) as exc:
         raise RelayError('Не вдалося обробити відео або перевищено час очікування.') from exc
 
 
 def probe(path):
     try:
-        info = json.loads(run(['ffprobe', '-v', 'error', '-show_streams', '-show_format', '-of', 'json', str(path)], 30))
+        info = json.loads(run(['ffprobe', '-v', 'error', '-protocol_whitelist', 'file', '-show_entries', 'stream=codec_type,codec_name,pix_fmt,width,height:stream_disposition=attached_pic:format=duration', '-of', 'json', str(path)], 30))
         v = next(s for s in info['streams'] if s['codec_type'] == 'video' and not s.get('disposition', {}).get('attached_pic'))
         a = next((s for s in info['streams'] if s['codec_type'] == 'audio'), None)
         duration = float(info['format']['duration'])
@@ -112,7 +118,7 @@ def split_video(base, source_size, duration, folder):
 def prepare_video(source, folder):
     v, a, duration = probe(source)
     out = folder / 'telegram.mp4'
-    base = ['ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error', '-y', '-filter_threads', '1', '-i', str(source), '-map', '0:V:0', '-map', '0:a:0?', '-sn', '-dn', '-map_metadata', '-1']
+    base = ['ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error', '-y', '-filter_threads', '1', '-threads', '2', '-protocol_whitelist', 'file', '-i', str(source), '-map', '0:V:0', '-map', '0:a:0?', '-sn', '-dn', '-map_metadata', '-1']
     tail = ['-movflags', '+faststart', str(out)]
     w, h = int(v['width']), int(v['height'])
     source_size = source.stat().st_size
@@ -165,7 +171,7 @@ def download(url, folder):
     if urlsplit(url).hostname in IG and IG_SHARE_PATH.fullmatch(urlsplit(url).path):
         with httpx.Client(timeout=10, trust_env=False) as client:
             url = resolve_instagram_share(url, client)
-    args = [sys.executable, '-m', 'yt_dlp', '--ignore-config', '--no-playlist', '--playlist-items', '1', '--no-progress', '--no-warnings', '--no-cache-dir', '--socket-timeout', '20', '--retries', '1', '--fragment-retries', '1', '--max-filesize', str(MAX_SOURCE_BYTES), '--match-filter', f'duration <=? {MAX_DURATION}', '-f', 'bv*[height<=1280]+ba/b[height<=1280]/b', '--merge-output-format', 'mp4', '-o', str(folder / 'source.%(ext)s'), '--', url]
+    args = [sys.executable, '-m', 'yt_dlp', '--ignore-config', '--no-playlist', '--playlist-items', '1', '--no-progress', '--no-warnings', '--no-cache-dir', '--socket-timeout', '20', '--extractor-retries', '1', '--retries', '1', '--fragment-retries', '1', '--max-filesize', str(MAX_SOURCE_BYTES), '--match-filter', f'duration <=? {MAX_DURATION}', '-f', 'bv*[height<=1280]+ba/b[height<=1280]/b', '--merge-output-format', 'mp4', '-o', str(folder / 'source.%(ext)s'), '--', url]
     try:
         run(args, 180)
     except RelayError as exc:
@@ -185,8 +191,17 @@ class Telegram:
         self.client = client
 
     async def call(self, method, data=None, files=None):
-        response = await self.client.post(self.base + method, data=data or {}, files=files)
-        result = response.json()
+        # Retry only explicit throttling; timeouts can conceal a successful send.
+        for attempt in range(2):
+            response = await self.client.post(self.base + method, data=data or {}, files=files)
+            result = response.json()
+            delay = (result.get('parameters') or {}).get('retry_after')
+            if (attempt or response.status_code != 429 or result.get('ok')
+                    or type(delay) is not int or not 1 <= delay <= 30):
+                break
+            await asyncio.sleep(delay)
+            for _, stream, _ in (files or {}).values():
+                stream.seek(0)
         if not result.get('ok'):
             # Avoid logging API URLs, tokens, raw message text and external links.
             raise RelayError(f'Telegram API: {result.get("error_code", response.status_code)}')
@@ -213,8 +228,12 @@ class Telegram:
         data = {**self.reply_data(message), 'supports_streaming': 'true', 'disable_notification': 'true', 'caption': caption}
         if part is not None:
             data['caption'] += f' · {part}'
-        with path.open('rb') as f:
-            await self.call('sendVideo', data, {'video': ('video.mp4', f, 'video/mp4')})
+        if isinstance(path, str):  # Previously uploaded Telegram file ID, not a URL.
+            result = await self.call('sendVideo', {**data, 'video': path})
+        else:
+            with path.open('rb') as f:
+                result = await self.call('sendVideo', data, {'video': ('video.mp4', f, 'video/mp4')})
+        return result.get('video', {}).get('file_id')
 
 
 def group_message(m):
@@ -228,15 +247,51 @@ async def safe_reply(api, message, text):
         LOG.warning('Reply failed')
 
 
-async def worker(api, queue):
+class RelayQueue(asyncio.Queue):
+    def __init__(self):
+        super().__init__(maxsize=20)
+        self.windows = OrderedDict()
+
+    def admit(self, message):
+        key = (message['chat']['id'], message.get('from', {}).get('id'))
+        now = monotonic()
+        start, count = self.windows.pop(key, (now, 0))
+        if now - start >= 30:
+            start, count = now, 0
+        self.windows[key] = start, min(count + 1, 3)
+        if len(self.windows) > 2048:
+            self.windows.popitem(last=False)
+        return count < 3
+
+
+async def worker(api, queue, cache=None):
+    if cache is None:
+        cache = OrderedDict()
     while True:
         message, url = await queue.get()
         try:
+            key = (message['chat']['id'], url)
+            now = monotonic()
+            while cache and next(iter(cache.values()))[0] <= now:
+                cache.popitem(last=False)
+            if key in cache:
+                _, file_id = cache[key]
+                try:
+                    await api.video(message, file_id, url)
+                except Exception:
+                    cache.pop(key, None)
+                    raise  # Never repeat an ambiguous upload.
+                continue
             with tempfile.TemporaryDirectory(prefix='meme-relay-') as temp:
                 paths = await asyncio.to_thread(download, url, Path(temp))
                 for index, path in enumerate(paths, 1):
                     part = f'{index}/{len(paths)}' if len(paths) > 1 else None
-                    await api.video(message, path, url, part=part)
+                    file_id = await api.video(message, path, url, part=part)
+                    if len(paths) == 1 and isinstance(file_id, str) and file_id:
+                        cache[key] = monotonic() + 300, file_id
+                        cache.move_to_end(key)
+                        if len(cache) > 128:
+                            cache.popitem(last=False)
             LOG.info('Video delivered')
         except RelayError as exc:
             LOG.warning('Video request failed: %s', exc)
@@ -260,11 +315,15 @@ async def dispatch(api, queue, message, allowed, username):
     else:
         command = (message.get('text') or '').split(maxsplit=1)
         if command and command[0].lower() in ('/chatid', '/chatid@' + username.lower()):
+            if isinstance(queue, RelayQueue) and not queue.admit(message):
+                return
             await safe_reply(api, message, f'ID групи: {chat_id}')
             return
         if chat_id not in allowed or chat_id >= 0:
             return
     for url in extract_links(message):
+        if isinstance(queue, RelayQueue) and not queue.admit(message):
+            break
         try:
             queue.put_nowait((message, url))
         except asyncio.QueueFull:
@@ -281,8 +340,9 @@ async def main(token, allowed):
         await api.call('deleteWebhook', {'drop_pending_updates': 'false'})
         groups = sum(chat_id < 0 for chat_id in allowed)
         LOG.info('Started @%s; configured groups: %s; configured private chats: %s', me.get('username'), groups, len(allowed) - groups)
-        queue = asyncio.Queue(maxsize=20)
-        workers = [asyncio.create_task(worker(api, queue)) for _ in range(2)]
+        queue = RelayQueue()
+        cache = OrderedDict()
+        workers = [asyncio.create_task(worker(api, queue, cache)) for _ in range(2)]
         offset = 0
         try:
             while True:
