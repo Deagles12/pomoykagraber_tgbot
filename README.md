@@ -1,5 +1,7 @@
 # Meme Relay Bot
 
+**Self-hosted Telegram bot that replies to supported public video links with MP4 files.** Supports Instagram, TikTok and X, with Docker Compose and native Python deployment. A chat allowlist limits downloads to configured chats. Availability depends on upstream platforms; download and share only content you have permission to use.
+
 Киньте посилання на публічне відео з Instagram, TikTok або X у групу Telegram. Бот завантажить відео й відповість MP4-файлом на ваше повідомлення. Завантаження запускається автоматично. Бот також працює в дозволених приватних чатах.
 
 ## 1. Підготуйте бота в Telegram
@@ -16,10 +18,10 @@
 
 Для Proxmox створіть Debian VM. Для старту можна виділити 2 vCPU, 2 ГБ RAM і 16 ГБ диска. Увімкніть **Start at boot** у налаштуваннях VM. Команди нижче виконуйте **всередині VM** від звичайного користувача з доступом до Docker. Потрібні Git, Docker Engine і команда `docker compose`.
 
-Репозиторій приватний. Для клонування через SSH використайте ключ із доступом до нього.
+Для публічного доступу використовуйте HTTPS; якщо репозиторій приватний, GitHub вимагатиме автентифікацію.
 
 ```bash
-git clone git@github.com:Deagles12/pomoykagraber_tgbot.git
+git clone https://github.com/Deagles12/pomoykagraber_tgbot.git
 cd pomoykagraber_tgbot
 install -m 600 .env.example .env
 printf 'RELAY_UID=%s\n' "$(id -u)" >> .env
