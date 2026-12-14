@@ -4,3 +4,12 @@
 .venv/
 __pycache__/
 *.pyc
+
+# Local credentials and runtime data
+*.pem
+*.pfx
+*.key
+*.biprivatekey
+*.sqlite
+*.sqlite3
+*.log
