@@ -127,3 +127,7 @@ bash scripts/deploy-main.sh
 ## Тести
 
 У середовищі, де встановлені залежності, виконайте `python -m unittest -v`. Для тестів обробки фото та відео потрібні FFmpeg і FFprobe. Мережеві відповіді та Telegram API в тестах імітуються без токена.
+
+## License
+
+Original project code and documentation are available under the [MITNC-1.0 License](LICENSE). Third-party dependencies and materials retain their own licenses.
