@@ -1,0 +1,138 @@
+import json
+import asyncio
+import tempfile
+import subprocess
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import httpx
+import bot
+
+
+class MediaDiscovery(unittest.TestCase):
+    def fetch(self, url, html):
+        def handler(req):
+            if req.url.host == 'publish.twitter.com':
+                return httpx.Response(200, json={'author_name':'Dee','html':'<blockquote><p>Post text</p></blockquote>'})
+            return httpx.Response(200, text=html, headers={'content-type':'text/html'})
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            return bot.fetch_preview(url, client)
+
+    def test_ig_ordered_mixed_carousel_not_cover_images(self):
+        m={'shortcode':'ABC','edge_media_to_caption':{'edges':[{'node':{'text':'Caption\n\nLine 2'}}]},
+           'edge_sidecar_to_children':{'edges':[{'node':{'display_url':'https://s1.cdninstagram.com/one.jpg'}},
+                {'node':{'is_video':True,'display_url':'https://s1.cdninstagram.com/c.jpg',
+                         'video_url':'https://s1.cdninstagram.com/two.mp4'}},
+                {'node':{'display_url':'https://s1.cdninstagram.com/three.jpg'}}]}}
+        other=dict(m,shortcode='XYZ')
+        html='<script type="application/json">'+json.dumps({'related':other, 'post':m})+'</script>'
+        p=self.fetch('https://www.instagram.com/p/ABC/', html)
+        self.assertEqual(p.body, 'Caption\n\nLine 2')
+        self.assertEqual([(r.kind,r.url.rsplit('/',1)[1]) for r in p.media],
+                         [('photo','one.jpg'),('video','two.mp4'),('photo','three.jpg')])
+        self.assertTrue(p.structured)
+
+    def test_tiktok_native_photo_gallery(self):
+        data={'__DEFAULT_SCOPE__':{'webapp.video-detail':{'itemInfo':{'itemStruct':{
+            'id':'123','desc':'Gallery','author':{'uniqueId':'dee'},
+            'imagePost':{'images':[{'imageURL':{'urlList':['https://p1.tiktokcdn.com/one.webp']}},
+                                   {'imageURL':{'urlList':['https://p1.tiktokcdn.com/two.webp']}}]}}}}}}
+        p=self.fetch('https://www.tiktok.com/@dee/photo/123/', '<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">'+json.dumps(data)+'</script>')
+        self.assertEqual(len(p.media), 2)
+        self.assertEqual(p.author, 'dee')
+
+    def test_x_embed_text_and_page_photo(self):
+        self.assertEqual(bot.normalize_url('https://x.com/dee/status/12/photo/3'), 'https://x.com/dee/status/12/')
+        p=self.fetch('https://x.com/dee/status/12/', '<meta property="og:image" content="https://pbs.twimg.com/media/test.jpg">')
+        self.assertEqual(p.body, 'Post text')
+        self.assertEqual(p.media[0].kind, 'photo')
+
+    def test_media_redirect_cannot_leave_source_cdn(self):
+        targets=[]
+        def handler(r):
+            targets.append(r.url.host)
+            return httpx.Response(302,headers={'location':'https://127.0.0.1/secret'})
+        with tempfile.TemporaryDirectory() as tmp, httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            f=Path(tmp)/'file'
+            with self.assertRaises(bot.RelayError):
+                bot.download_attachment(client, 'Instagram', bot.Attachment('photo','https://s.cdninstagram.com/a.jpg'), f)
+            self.assertFalse(f.exists())
+        self.assertEqual(targets,['s.cdninstagram.com'])
+
+    def test_oversize_media_not_saved(self):
+        with tempfile.TemporaryDirectory() as tmp, httpx.Client(transport=httpx.MockTransport(
+                lambda req: httpx.Response(200, content=b'test', headers={'content-type':'image/jpeg','content-length':'20000000'}))) as client:
+            f=Path(tmp)/'file'
+            with self.assertRaises(bot.RelayError):
+                bot.download_attachment(client,'Instagram',bot.Attachment('photo','https://s.cdninstagram.com/a.jpg'),f)
+            self.assertFalse(f.exists())
+
+    def test_downloads_and_converts_real_png_to_jpeg(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / 'test.png'
+            subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','testsrc2=size=128x96','-frames:v','1',str(src)],check=True)
+            buf = src.read_bytes()
+            with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(
+                    200, headers={'content-type':'image/png'}, content=buf))) as client:
+                post = bot.PostPreview('https://www.instagram.com/p/ABC/',
+                    media=(bot.Attachment('photo','https://s.cdninstagram.com/a.png'),),structured=True)
+                media, missed = bot.prepare_post_media(post,root,client)
+            self.assertFalse(missed)
+            self.assertEqual(media[0][0],'photo')
+            self.assertTrue(media[0][1].read_bytes().startswith(b'\xff\xd8\xff'))
+            self.assertFalse((root / 'post-00' / 'source.img').exists())
+
+
+class AlbumDelivery(unittest.IsolatedAsyncioTestCase):
+    async def test_worker_replies_with_album_without_old_video_download(self):
+        api=AsyncMock()
+        q=asyncio.Queue()
+        url='https://www.instagram.com/p/ABC/'
+        post=bot.PostPreview(url, body='Caption', structured=True,
+                             media=(bot.Attachment('photo','https://s.cdninstagram.com/a.jpg'),))
+        reply={'message_id':91}
+        await q.put((reply,url))
+        with patch('bot.fetch_preview',return_value=post), patch('bot.download') as old, \
+                patch('bot.prepare_post_media',return_value=((('photo',Path('a.jpg')),('video',Path('b.mp4'))),1)):
+            task=asyncio.create_task(bot.worker(api,q))
+            try:
+                await asyncio.wait_for(q.join(),timeout=5)
+            finally:
+                task.cancel()
+                await asyncio.gather(task,return_exceptions=True)
+        old.assert_not_called()
+        api.post_media.assert_awaited_once_with(reply,post,(('photo',Path('a.jpg')),('video',Path('b.mp4'))),1)
+        api.post_preview.assert_not_awaited()
+
+    async def test_album_preserves_order_reply_topic_and_long_text(self):
+        calls=[]
+        async def handler(req):
+            calls.append((req.url.path,await req.aread()))
+            return httpx.Response(200,json={'ok':True,'result':{}})
+        message={'chat':{'id':-1},'message_id':22,'is_topic_message':True,'message_thread_id':11}
+        post=bot.PostPreview('https://x.com/dee/status/12/','Name','🙂'*1200)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with tempfile.TemporaryDirectory() as tmp:
+                a,b=Path(tmp)/'a.jpg',Path(tmp)/'b.mp4'
+                a.write_bytes(b'photo-data'); b.write_bytes(b'video-data')
+                await bot.Telegram('fake',client).post_media(message,post,(('photo',a),('video',b)))
+        self.assertTrue(calls[0][0].endswith('/sendMediaGroup'))
+        payload=calls[0][1]
+        self.assertLess(payload.index(b'"type": "photo"'),payload.index(b'"type": "video"'))
+        self.assertIn(b'"message_id": 22',payload)
+        self.assertIn(b'name="message_thread_id"\r\n\r\n11',payload)
+        self.assertIn(b'photo-data',payload); self.assertIn(b'video-data',payload)
+        self.assertTrue(calls[1][0].endswith('/sendMessage'))
+
+    async def test_single_photo_is_uploaded_and_text_embedded(self):
+        api=bot.Telegram('fake',None); api.call=AsyncMock()
+        message={'chat':{'id':-1},'message_id':22}
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/'a.jpg'; p.write_bytes(b'photo')
+            await api.post_media(message,bot.PostPreview('https://www.instagram.com/p/ABC/',body='Text < 2'),(('photo',p),))
+        method,data,files=api.call.call_args.args
+        self.assertEqual(method,'sendPhoto')
+        self.assertIn('Text &lt; 2',data['caption'])
+        self.assertIn('photo',files)

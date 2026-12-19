@@ -126,7 +126,7 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
                 path.write_bytes(b'video')
                 seen.append(path)
             return tuple(seen)
-        with patch.object(bot, 'download', fake_download):
+        with patch.object(bot, 'download', fake_download), patch.object(bot, 'fetch_preview', side_effect=bot.PostPreview):
             task = asyncio.create_task(bot.worker(api, q))
             await q.put((m, 'https://vm.tiktok.com/Abc/'))
             await asyncio.wait_for(q.join(), 5)

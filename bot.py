@@ -8,6 +8,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from html import escape
 from html.parser import HTMLParser
@@ -30,7 +32,16 @@ TT = {'tiktok.com', 'www.tiktok.com', 'm.tiktok.com'}
 SHORT = {'vm.tiktok.com', 'vt.tiktok.com'}
 X_HOSTS = {'x.com', 'www.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'}
 PHOTO_PATH = re.compile(r'/@[A-Za-z0-9_.-]+/photo/\d+/?')
-MAX_PREVIEW_BYTES = 384 * 1024
+MAX_PREVIEW_BYTES = 2 * 1024 * 1024
+MAX_IMAGE_SOURCE = 14_000_000
+MAX_POST_SOURCE = 200_000_000
+MAX_POST_ITEMS = 20
+CDN_SUFFIXES = {
+    'Instagram': ('cdninstagram.com', 'fbcdn.net'),
+    'TikTok': ('tiktokcdn.com', 'tiktokcdn-us.com', 'tiktokv.com', 'tiktokcdn-eu.com',
+               'ibytedtos.com', 'byteoversea.com', 'byteoversea.net'),
+    'X': ('pbs.twimg.com', 'video.twimg.com'),
+}
 
 
 class RelayError(Exception):
@@ -53,9 +64,9 @@ def normalize_url(raw):
             host = 'www.tiktok.com'
         elif host in SHORT and re.fullmatch(r'/[A-Za-z0-9_-]+/?', path):
             pass
-        elif host in X_HOSTS and re.fullmatch(r'/(?:[A-Za-z0-9_]{1,15}|i/web)/status/[0-9]+(?:/video/[1-9][0-9]*)?/?', path):
+        elif host in X_HOSTS and re.fullmatch(r'/(?:[A-Za-z0-9_]{1,15}|i/web)/status/[0-9]+(?:/(?:photo|video)/[1-9][0-9]*)?/?', path):
             host = 'x.com'
-            path = path.lower()
+            path = re.sub(r'/photo/[1-9][0-9]*/?$', '/', path.lower())
         else:
             return None
         return urlunsplit(('https', host, path.rstrip('/') + '/', '', ''))
@@ -94,10 +105,18 @@ def can_preview(url):
 
 
 @dataclass(frozen=True)
+class Attachment:
+    kind: str
+    url: str
+
+
+@dataclass(frozen=True)
 class PostPreview:
     url: str
     author: str = ''
     body: str = ''
+    media: tuple = ()
+    structured: bool = False
 
 
 class PreviewParser(HTMLParser):
@@ -108,16 +127,24 @@ class PreviewParser(HTMLParser):
         self.in_quote = False
         self.in_para = False
         self.ignored = False
+        self.meta_media = []
+        self.documents = []
+        self.script = None
 
     def handle_starttag(self, tag, attrs):
         if tag in ('script', 'style'):
             self.ignored = True
+            data = dict(attrs)
+            if tag == 'script' and (data.get('type') in ('application/json', 'application/ld+json')
+                                    or data.get('id') in ('__UNIVERSAL_DATA_FOR_REHYDRATION__', 'SIGI_STATE')):
+                self.script = []
         elif tag == 'meta':
             data = dict(attrs)
             key = data.get('property') or data.get('name')
             value = data.get('content')
             if key and value:
                 self.meta.setdefault(key.lower(), value)
+                self.meta_media.append((key.lower(), value))
         elif tag == 'blockquote':
             self.in_quote = True
         elif tag == 'p' and self.in_quote:
@@ -128,6 +155,12 @@ class PreviewParser(HTMLParser):
     def handle_endtag(self, tag):
         if tag in ('script', 'style'):
             self.ignored = False
+            if tag == 'script' and self.script is not None:
+                try:
+                    self.documents.append(json.loads(''.join(self.script)))
+                except (ValueError, RecursionError):
+                    pass
+                self.script = None
         elif tag == 'p' and self.in_para:
             self.in_para = False
             self.quote.append('\n\n')
@@ -135,8 +168,121 @@ class PreviewParser(HTMLParser):
             self.in_quote = self.in_para = False
 
     def handle_data(self, data):
+        if self.script is not None:
+            self.script.append(data)
         if self.in_para and not self.ignored:
             self.quote.append(data)
+
+
+def media_url_allowed(site, url):
+    try:
+        if not isinstance(url, str) or len(url) > 4096:
+            return False
+        target = urlsplit(url)
+        host = target.hostname or ''
+        if target.scheme != 'https' or target.username is not None or target.password is not None or target.port is not None:
+            return False
+        if site == 'X':
+            return (host == 'pbs.twimg.com' and target.path.startswith('/media/')) or host == 'video.twimg.com'
+        return any(host == suffix or host.endswith('.' + suffix) for suffix in CDN_SUFFIXES.get(site, ()))
+    except ValueError:
+        return False
+
+
+def first_url(site, *values):
+    nodes = list(reversed(values))
+    while nodes:
+        value = nodes.pop()
+        if media_url_allowed(site, value):
+            return value
+        if isinstance(value, (list, tuple)):
+            nodes.extend(reversed(value))
+        if isinstance(value, dict):
+            nodes.extend(reversed([value.get(k) for k in ('url', 'urlList', 'UrlList', 'src')]))
+    return ''
+
+
+def dict_nodes(values):
+    pending = list(reversed(values))
+    for _ in range(50000):
+        if not pending:
+            return
+        node = pending.pop()
+        if isinstance(node, dict):
+            yield node
+            pending.extend(reversed(list(node.values())))
+        elif isinstance(node, list):
+            pending.extend(reversed(node))
+
+
+def object_value(obj, *path):
+    for key in path:
+        if not isinstance(obj, dict):
+            return None
+        obj = obj.get(key)
+    return obj
+
+
+def ordered_attachments(entries):
+    return tuple(dict.fromkeys(entries))[:MAX_POST_ITEMS]
+
+
+def ig_item(node):
+    video = first_url('Instagram', node.get('video_url'), node.get('video_versions'))
+    if video:
+        return Attachment('video', video)
+    if node.get('is_video') or node.get('media_type') == 2:
+        return None
+    photo = first_url('Instagram', node.get('display_url'), object_value(node, 'image_versions2', 'candidates'))
+    return Attachment('photo', photo) if photo else None
+
+
+def structured_post(site, url, documents):
+    """Only inspect public JSON embedded in the matched post, not related posts."""
+    parts = urlsplit(url).path.strip('/').split('/')
+    key = parts[1] if site == 'Instagram' and len(parts) >= 2 else (
+        parts[parts.index('status') + 1] if site == 'X' and 'status' in parts else parts[-1])
+    for node in dict_nodes(documents):
+        if site == 'Instagram' and (node.get('shortcode') == key or node.get('code') == key):
+            sidecar = object_value(node, 'edge_sidecar_to_children', 'edges')
+            children = [object_value(x, 'node') for x in sidecar] if isinstance(sidecar, list) else node.get('carousel_media')
+            media = [item for x in (children if isinstance(children, list) else [node])
+                     if isinstance(x, dict) and (item := ig_item(x))]
+            caps = object_value(node, 'edge_media_to_caption', 'edges')
+            text = object_value(caps[0], 'node', 'text') if isinstance(caps, list) and caps else object_value(node, 'caption', 'text')
+            author = object_value(node, 'owner', 'username') or object_value(node, 'user', 'username')
+        elif site == 'TikTok' and str(node.get('id', '')) == key and ('imagePost' in node or 'video' in node):
+            imgs = object_value(node, 'imagePost', 'images')
+            if isinstance(imgs, list):
+                media = [Attachment('photo', src) for x in imgs if (src := first_url(site, object_value(x, 'imageURL'), object_value(x, 'displayImage')))]
+            else:
+                src = first_url(site, object_value(node, 'video', 'playAddr'), object_value(node, 'video', 'downloadAddr'))
+                media = [Attachment('video', src)] if src else []
+            text, author = node.get('desc'), object_value(node, 'author', 'uniqueId')
+        elif site == 'X' and str(node.get('rest_id') or node.get('id_str') or '') == key:
+            legacy = node.get('legacy') or node
+            mx = object_value(legacy, 'extended_entities', 'media') or object_value(legacy, 'entities', 'media')
+            media = []
+            for x in (mx if isinstance(mx, list) else []):
+                if not isinstance(x, dict):
+                    continue
+                if x.get('type') in ('video', 'animated_gif'):
+                    variants = object_value(x, 'video_info', 'variants')
+                    mp4s = [v for v in (variants if isinstance(variants, list) else []) if isinstance(v, dict) and v.get('content_type') == 'video/mp4']
+                    src = first_url(site, [v.get('url') for v in sorted(mp4s, key=lambda v: v.get('bitrate') if isinstance(v.get('bitrate'), int) else 0, reverse=True)])
+                    kind = 'video'
+                else:
+                    src = first_url(site, x.get('media_url_https'))
+                    kind = 'photo'
+                if src:
+                    media.append(Attachment(kind, src))
+            text, author = object_value(legacy, 'full_text'), parts[0] if parts else ''
+        else:
+            continue
+        if media or isinstance(text, str):
+            return (ordered_attachments(media), text if isinstance(text, str) else '',
+                    author if isinstance(author, str) else '')
+    return (), '', ''
 
 
 def read_preview_body(response):
@@ -159,9 +305,10 @@ def fetch_preview(url, client=None):
         with httpx.Client(timeout=7, trust_env=False) as session:
             return fetch_preview(url, session)
     source = url
+    embed_author = embed_text = ''
     headers = {'Accept-Encoding': 'identity'}
-    try:
-        if platform(url) == 'X':
+    if platform(url) == 'X':
+        try:
             with client.stream('GET', 'https://publish.twitter.com/oembed',
                                params={'url': url, 'omit_script': 'true', 'dnt': 'true'},
                                headers=headers, follow_redirects=False) as resp:
@@ -171,7 +318,11 @@ def fetch_preview(url, client=None):
                         parser = PreviewParser()
                         parser.feed(data.get('html') if isinstance(data.get('html'), str) else '')
                         author = data.get('author_name')
-                        return PostPreview(url, author if isinstance(author, str) else '', ''.join(parser.quote).strip())
+                        embed_author = author if isinstance(author, str) else ''
+                        embed_text = ''.join(parser.quote).strip()
+        except (httpx.HTTPError, ValueError):
+            pass
+    try:
         visited = set()
         for _ in range(4):
             if url in visited:
@@ -204,10 +355,20 @@ def fetch_preview(url, client=None):
                         body = match[2]
                 if body and re.match(r'(?i)^(log in|sign up|watch the latest|see instagram photos and videos)', body.strip()):
                     body = ''
-                return PostPreview(url, author, body)
+                site = platform(url)
+                media, post_text, post_author = structured_post(site, url, parser.documents)
+                if media:
+                    return PostPreview(url, post_author or embed_author or author, post_text or embed_text or body, media, True)
+                vids = ordered_attachments(Attachment('video', v) for k, v in parser.meta_media
+                                           if k in ('og:video', 'og:video:url', 'og:video:secure_url', 'twitter:player:stream')
+                                           and media_url_allowed(site, v) and urlsplit(v).path.lower().endswith('.mp4'))
+                photos = ordered_attachments(Attachment('photo', v) for k, v in parser.meta_media
+                                             if k in ('og:image', 'og:image:secure_url', 'twitter:image')
+                                             and media_url_allowed(site, v))
+                return PostPreview(url, post_author or embed_author or author, post_text or embed_text or body, vids or photos)
     except (httpx.HTTPError, ValueError, LookupError):
         pass
-    return PostPreview(url)
+    return PostPreview(url, embed_author, embed_text)
 
 
 def clip_text(value, limit):
@@ -225,6 +386,27 @@ def format_preview(post):
     body = clip_text(post.body, 1700)
     link = f'<a href="{escape(post.url, quote=True)}">Відкрити оригінал</a>'
     return '\n\n'.join(part for part in (label, escape(body, quote=False), link) if part)
+
+
+def split_text(value, limit):
+    data = value.encode('utf-16-le', errors='ignore')
+    if len(data) <= 2 * limit:
+        return value, ''
+    head = data[:2 * limit].decode('utf-16-le', errors='ignore')
+    edge = max(head.rfind('\n'), head.rfind(' '))
+    if edge >= len(head) * .72:
+        head = head[:edge]
+    return head.rstrip(), value[len(head):].lstrip()
+
+
+def post_caption(post, body_limit):
+    label = f'<b>{platform(post.url)}</b>'
+    author = ' '.join(clip_text(post.author, 110).split())
+    if author:
+        label += f' · {escape(author)}'
+    body, rest = split_text(clip_text(post.body, 20_000), body_limit)
+    link = f'<a href="{escape(post.url, quote=True)}">Відкрити оригінал</a>'
+    return '\n\n'.join(part for part in (label, escape(body, quote=False), link) if part), rest
 
 
 def run(args, timeout):
@@ -332,6 +514,90 @@ def download(url, folder):
     return prepare_video(source, folder)
 
 
+def download_attachment(client, site, ref, destination, budget=MAX_POST_SOURCE):
+    limit = min(budget, MAX_IMAGE_SOURCE if ref.kind == 'photo' else MAX_SOURCE_BYTES)
+    url = ref.url
+    end = time.monotonic() + 40
+    for _ in range(4):
+        if not media_url_allowed(site, url):
+            break
+        try:
+            with client.stream('GET', url, headers={'Accept-Encoding': 'identity'}, follow_redirects=False) as response:
+                nxt = response.next_request
+                if nxt:
+                    url = str(nxt.url)
+                    continue
+                mime = response.headers.get('content-type', '').split(';', 1)[0].strip().lower()
+                accepted = {'image/jpeg', 'image/png', 'image/webp', 'image/gif'} if ref.kind == 'photo' else {'video/mp4', 'application/octet-stream'}
+                length = response.headers.get('content-length', '0')
+                if (response.status_code != 200 or mime not in accepted or limit <= 0
+                        or response.headers.get('content-encoding', 'identity').lower() != 'identity'
+                        or not length.isdecimal() or int(length) > limit):
+                    break
+                seen = 0
+                with destination.open('xb') as target:
+                    for block in response.iter_bytes(chunk_size=65536):
+                        seen += len(block)
+                        if seen > limit or time.monotonic() > end:
+                            raise RelayError('Медіафайл перевищив ліміт.')
+                        target.write(block)
+                if seen == 0:
+                    break
+                return seen
+        except (httpx.HTTPError, OSError, ValueError) as exc:
+            raise RelayError('Файл із поста недоступний.') from exc
+    raise RelayError('Файл із поста недоступний.')
+
+
+def prepare_photo(source, folder):
+    with source.open('rb') as stream:
+        sig = stream.read(16)
+    codec = ('mjpeg' if sig.startswith(b'\xff\xd8\xff') else
+             'png' if sig.startswith(b'\x89PNG\r\n\x1a\n') else
+             'webp' if sig[:4] == b'RIFF' and sig[8:12] == b'WEBP' else
+             'gif' if sig[:6] in (b'GIF87a', b'GIF89a') else '')
+    if not codec:
+        raise RelayError('Фото недоступне в підтримуваному форматі.')
+    out = folder / 'telegram.jpg'
+    run(['ffmpeg','-nostdin','-hide_banner','-loglevel','error','-y','-protocol_whitelist','file,pipe',
+         '-max_pixels','25000000','-threads','2','-c:v',codec,'-i',str(source),
+         '-frames:v','1','-vf',
+         "scale=w='min(iw,1920)':h='min(ih,1920)':force_original_aspect_ratio=decrease,"
+         "pad=width='max(iw,ceil(ih/20))':height='max(ih,ceil(iw/20))':x='(ow-iw)/2':y='(oh-ih)/2':color=white,setsar=1",
+         '-map_metadata','-1','-q:v','4',str(out)],45)
+    if not 0 < out.stat().st_size <= 9_500_000:
+        raise RelayError('Фото перевищує ліміт Telegram.')
+    return out
+
+
+def prepare_post_media(post, folder, client=None):
+    if client is None:
+        with httpx.Client(timeout=10, trust_env=False) as session:
+            return prepare_post_media(post, folder, session)
+    result = []
+    missed = 0
+    budget = MAX_POST_SOURCE
+    for index, ref in enumerate(post.media[:MAX_POST_ITEMS]):
+        item = folder / f'post-{index:02d}'
+        item.mkdir()
+        raw = item / ('source.mp4' if ref.kind == 'video' else 'source.img')
+        try:
+            budget -= download_attachment(client, platform(post.url), ref, raw, budget)
+            if ref.kind == 'photo':
+                result.append(('photo', prepare_photo(raw, item)))
+            else:
+                with raw.open('rb') as stream:
+                    if stream.read(12)[4:8] != b'ftyp':
+                        raise RelayError('Формат відео не підтримується.')
+                result.extend(('video', p) for p in prepare_video(raw, item))
+        except (RelayError, OSError):
+            missed += 1
+        finally:
+            if raw.exists():
+                raw.unlink()
+    return tuple(result), missed
+
+
 class Telegram:
     def __init__(self, token, client):
         self.base = 'https://api.telegram.org/bot' + token + '/'
@@ -356,9 +622,46 @@ class Telegram:
         await self.call('sendMessage', {**self.reply_data(message), 'text': text, 'disable_notification': 'true'})
 
     async def post_preview(self, message, post):
-        await self.call('sendMessage', {**self.reply_data(message), 'text': format_preview(post), 'parse_mode': 'HTML',
+        caption, rest = post_caption(post, 3500)
+        await self.call('sendMessage', {**self.reply_data(message), 'text': caption, 'parse_mode': 'HTML',
                                         'link_preview_options': json.dumps({'url': post.url}),
                                         'disable_notification': 'true'})
+        await self.continuation(message, rest)
+
+    async def continuation(self, message, text):
+        while text:
+            chunk, text = split_text(text, 3500)
+            await self.call('sendMessage', {**self.reply_data(message), 'text': chunk,
+                                            'link_preview_options': '{"is_disabled":true}',
+                                            'disable_notification': 'true'})
+
+    async def post_media(self, message, post, media, missed=0):
+        caption, rest = post_caption(post, 800)
+        if missed:
+            caption += f'\n\nДеякі вкладення недоступні ({missed}).'
+        common = {**self.reply_data(message), 'disable_notification':'true'}
+        for offset in range(0, len(media), 10):
+            batch = media[offset:offset+10]
+            with ExitStack() as files_open:
+                files = {}
+                entries = []
+                for index, (kind, path) in enumerate(batch):
+                    key = kind if len(batch) == 1 else f'item{index}'
+                    ext, mime = ('jpg', 'image/jpeg') if kind == 'photo' else ('mp4', 'video/mp4')
+                    files[key] = (f'{key}.{ext}', files_open.enter_context(path.open('rb')), mime)
+                    entry = {'type':kind, 'media':f'attach://{key}'}
+                    if kind == 'video':
+                        entry['supports_streaming'] = True
+                    if index == offset == 0:
+                        entry.update(caption=caption, parse_mode='HTML')
+                    entries.append(entry)
+                if len(batch) == 1:
+                    fields = {k: str(v).lower() if isinstance(v, bool) else v for k,v in entries[0].items()
+                              if k not in ('type','media')}
+                    await self.call('sendPhoto' if batch[0][0] == 'photo' else 'sendVideo', {**common, **fields}, files)
+                else:
+                    await self.call('sendMediaGroup', {**common,'media':json.dumps(entries, ensure_ascii=False)}, files)
+        await self.continuation(message, rest)
 
     async def video(self, message, path, url, part=None):
         host = urlsplit(url).hostname
@@ -391,15 +694,35 @@ async def worker(api, queue):
         message, url = await queue.get()
         try:
             with tempfile.TemporaryDirectory(prefix='meme-relay-') as temp:
+                folder = Path(temp)
+                post = await asyncio.to_thread(fetch_preview, url)
+                resolved = post.url
+                photo_post = bool(PHOTO_PATH.fullmatch(urlsplit(resolved).path))
+                media, missed = (), 0
+                if post and post.media and (post.structured or photo_post or any(x.kind == 'video' for x in post.media)):
+                    media, missed = await asyncio.to_thread(prepare_post_media, post, folder)
+                if media:
+                    await api.post_media(message, post, media, missed)
+                    LOG.info('Post media delivered')
+                    continue
                 paths = ()
-                if not PHOTO_PATH.fullmatch(urlsplit(url).path):
+                if not photo_post:
                     try:
-                        paths = await asyncio.to_thread(download, url, Path(temp))
+                        paths = await asyncio.to_thread(download, resolved, folder)
                     except RelayError:
-                        if not can_preview(url):
+                        if not can_preview(url) and not post.body:
                             raise
-                if not paths:
-                    post = await asyncio.to_thread(fetch_preview, url)
+                if paths and post and post.body:
+                    await api.post_media(message, post, tuple(('video', path) for path in paths))
+                    LOG.info('Video post delivered')
+                    continue
+                if not paths and post:
+                    if post.media and not missed:
+                        media, missed = await asyncio.to_thread(prepare_post_media, post, folder)
+                    if media:
+                        await api.post_media(message, post, media, missed)
+                        LOG.info('Post media delivered')
+                        continue
                     await api.post_preview(message, post)
                     LOG.info('Post preview delivered')
                     continue

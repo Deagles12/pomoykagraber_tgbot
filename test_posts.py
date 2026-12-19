@@ -52,6 +52,8 @@ class PostPreview(unittest.TestCase):
 
     def test_x_oembed_uses_quote_not_scripts_or_date(self):
         def handler(req):
+            if req.url.host == 'x.com':
+                return httpx.Response(403)
             self.assertEqual(req.url.host, 'publish.twitter.com')
             self.assertEqual(req.url.params['omit_script'], 'true')
             return httpx.Response(200, json={'author_name':'Sam', 'html':
