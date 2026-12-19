@@ -496,7 +496,11 @@ def resolve_instagram_share(url, client):
 
 
 def yt_dlp_command(url, folder, *options):
-    return [sys.executable, '-m', 'yt_dlp', '--ignore-config', '--no-playlist', '--playlist-items', '1',
+    if platform(url) == 'X':
+        extractor = [str(ROOT / 'x_post_ytdlp.py'), '--no-plugin-dirs']
+    else:
+        extractor = ['-m', 'yt_dlp']
+    return [sys.executable, *extractor, '--ignore-config', '--no-playlist', '--playlist-items', '1',
             '--no-progress', '--no-warnings', '--no-cache-dir', '--socket-timeout', '20', '--retries', '1',
             '--fragment-retries', '1', '--write-info-json', *options,
             '-o', str(folder / 'source.%(ext)s'), '--', url]
@@ -678,7 +682,10 @@ class Telegram:
                                             'disable_notification': 'true'})
 
     async def post_media(self, message, post, media, missed=0):
-        caption, rest = post_caption(post, 800)
+        # Telegram counts the rendered text, not HTML syntax or the hidden URL.
+        author = ' '.join(clip_text(post.author, 110).split())
+        overhead = len(f'{platform(post.url)} · {author}\n\n\n\nВідкрити оригінал'.encode('utf-16-le')) // 2
+        caption, rest = post_caption(post, 1024 - overhead - (40 if missed else 2))
         if missed:
             caption += f'\n\nДеякі вкладення недоступні ({missed}).'
         common = {**self.reply_data(message), 'disable_notification':'true'}

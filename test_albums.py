@@ -86,6 +86,23 @@ class MediaDiscovery(unittest.TestCase):
 
 
 class AlbumDelivery(unittest.IsolatedAsyncioTestCase):
+    async def test_full_note_fits_below_the_video(self):
+        from x_post_ytdlp import original_note
+        text = 'Intro\n\n' + 'a' * 815 + '\n\nLast paragraph.'
+        result = {'__typename':'TweetWithVisibilityResults','tweet':{'rest_id':'12',
+                  'note_tweet':{'note_tweet_results':{'result':{'text':text}}}}}
+        self.assertEqual(original_note(result,'12'),text)
+        self.assertEqual(original_note(result,'13'),'')
+        self.assertEqual(original_note({'rest_id':'12','note_tweet':'bad'},'12'),'')
+        api=bot.Telegram('fake',None); api.call=AsyncMock()
+        with tempfile.TemporaryDirectory() as tmp:
+            f=Path(tmp)/'a.mp4'; f.write_bytes(b'data')
+            await api.post_media({'chat':{'id':-1},'message_id':12},
+                                 bot.PostPreview('https://x.com/dee/status/12/','Stefan 3D AI',text),
+                                 (('video',f),))
+        api.call.assert_awaited_once()
+        self.assertTrue(text in api.call.await_args.args[1]['caption'])
+
     async def test_x_video_uses_downloader_text_when_page_has_none(self):
         api=AsyncMock()
         q=asyncio.Queue()
