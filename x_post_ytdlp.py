@@ -1,6 +1,11 @@
 """Keep the original long-form caption from yt-dlp's permitted public X response."""
-from yt_dlp import main
+import json
+import re
+import sys
+
+from yt_dlp import YoutubeDL, main
 from yt_dlp.extractor.twitter import TwitterIE
+from yt_dlp.utils import ExtractorError
 
 
 def original_note(result, post_id):
@@ -38,5 +43,37 @@ class TwitterPostIE(TwitterIE, plugin_name='original-caption'):
         return result
 
 
+def public_post_fields(status, note, post_id):
+    if not isinstance(status, dict) or str(status.get('id_str') or status.get('id') or '') != post_id:
+        return {}
+    user = status.get('user')
+    entities = status.get('extended_entities') or status.get('entities')
+    return {
+        'body': note or status.get('full_text') or status.get('text') or '',
+        'author': (user.get('name') or user.get('screen_name') or '') if isinstance(user, dict) else '',
+        'media': entities.get('media', []) if isinstance(entities, dict) else [],
+    }
+
+
+def read_public_post(url):
+    match = re.fullmatch(r'https://x\.com/(?:[a-z0-9_]{1,15}|i/web)/status/([0-9]+)(?:/video/[1-9][0-9]*)?/?', url)
+    if not match:
+        return {}
+    # This is the same public upstream extractor used for X videos, without requiring a video.
+    with YoutubeDL({'quiet': True, 'no_warnings': True, 'cachedir': False, 'socket_timeout': 7,
+                    'retries': 0, 'noplaylist': True}, auto_init=False) as ydl:
+        extractor = TwitterPostIE(ydl)
+        extractor._original_note = ''
+        post_id = match[1]
+        try:
+            status = extractor._extract_status(post_id)
+        except ExtractorError:
+            return {}
+        return public_post_fields(status, extractor._original_note, post_id)
+
+
 if __name__ == '__main__':
-    main()
+    if len(sys.argv) == 3 and sys.argv[1] == '--public-post-json':
+        print(json.dumps(read_public_post(sys.argv[2]), ensure_ascii=True))
+    else:
+        main()

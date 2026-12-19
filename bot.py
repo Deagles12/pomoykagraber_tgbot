@@ -303,6 +303,10 @@ def fetch_preview(url, client=None):
     if normalize_url(url) != url:
         raise RelayError('Непідтримуване посилання.')
     if client is None:
+        if platform(url) == 'X':
+            post = fetch_public_x_post(url)
+            if post is not None:
+                return post
         with httpx.Client(timeout=7, trust_env=False) as session:
             return fetch_preview(url, session)
     source = url
@@ -370,6 +374,41 @@ def fetch_preview(url, client=None):
     except (httpx.HTTPError, ValueError, LookupError):
         pass
     return PostPreview(url, embed_author, embed_text)
+
+
+def fetch_public_x_post(url):
+    try:
+        raw = run([sys.executable, str(ROOT / 'x_post_ytdlp.py'), '--public-post-json', url], 20)
+        data = json.loads(raw)
+    except (RelayError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    author = data.get('author')
+    body = data.get('body')
+    mx = data.get('media')
+    media = []
+    for item in (mx if isinstance(mx, list) else []):
+        if not isinstance(item, dict):
+            continue
+        if item.get('type') == 'photo':
+            src = first_url('X', item.get('media_url_https'))
+            if src:
+                media.append(Attachment('photo', src))
+        elif item.get('type') in ('video', 'animated_gif'):
+            variants = object_value(item, 'video_info', 'variants')
+            choices = [v for v in (variants if isinstance(variants, list) else [])
+                       if isinstance(v, dict) and v.get('content_type') == 'video/mp4']
+            choices.sort(key=lambda v: v.get('bitrate') if isinstance(v.get('bitrate'), int) else 0, reverse=True)
+            src = first_url('X', [v.get('url') for v in choices])
+            if src:
+                media.append(Attachment('video', src))
+    body = body if isinstance(body, str) else ''
+    if not body and not media:
+        return None
+    # A status with attachments but no direct URLs may still be downloadable via yt-dlp's video path.
+    return PostPreview(url, author if isinstance(author, str) else '', body,
+                       ordered_attachments(media), bool(media or not mx))
 
 
 def clip_text(value, limit):
@@ -669,8 +708,9 @@ class Telegram:
 
     async def post_preview(self, message, post):
         caption, rest = post_caption(post, 3500)
+        preview = {'is_disabled': True} if post.body else {'url': post.url}
         await self.call('sendMessage', {**self.reply_data(message), 'text': caption, 'parse_mode': 'HTML',
-                                        'link_preview_options': json.dumps({'url': post.url}),
+                                        'link_preview_options': json.dumps(preview),
                                         'disable_notification': 'true'})
         await self.continuation(message, rest)
 
@@ -755,6 +795,10 @@ async def worker(api, queue):
                         post = await asyncio.to_thread(complete_direct_video_text, post, folder)
                     await api.post_media(message, post, media, missed)
                     LOG.info('Post media delivered')
+                    continue
+                if post.structured and not post.media and post.body:
+                    await api.post_preview(message, post)
+                    LOG.info('Text post delivered')
                     continue
                 paths = ()
                 if not photo_post:

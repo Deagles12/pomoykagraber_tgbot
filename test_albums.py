@@ -11,6 +11,22 @@ import bot
 
 
 class MediaDiscovery(unittest.TestCase):
+    def test_x_public_post_photo_is_native_attachment(self):
+        payload={'body':'Actual caption','author':'Binkg','media':[
+            {'type':'photo','media_url_https':'https://pbs.twimg.com/media/example.jpg'},
+            {'type':'photo','media_url_https':'https://example.org/track.jpg'}]}
+        with patch('bot.run',return_value=json.dumps(payload)) as run:
+            post=bot.fetch_public_x_post('https://x.com/dee/status/12/')
+        self.assertIn('--public-post-json',run.call_args.args[0])
+        self.assertTrue(post.structured)
+        self.assertEqual(post.body,'Actual caption')
+        self.assertEqual(post.media,(bot.Attachment('photo','https://pbs.twimg.com/media/example.jpg'),))
+
+    def test_x_public_fields_reject_unmatched_result(self):
+        from x_post_ytdlp import public_post_fields
+        self.assertEqual(public_post_fields({'id_str':'other','full_text':'Not the post'},'','12'),{})
+        self.assertEqual(public_post_fields({'id_str':'12','full_text':'Original'},'','12')['body'],'Original')
+
     def fetch(self, url, html):
         def handler(req):
             if req.url.host == 'publish.twitter.com':
@@ -86,6 +102,25 @@ class MediaDiscovery(unittest.TestCase):
 
 
 class AlbumDelivery(unittest.IsolatedAsyncioTestCase):
+    async def test_public_x_text_without_video_sends_body_not_link_preview(self):
+        api=bot.Telegram('fake',None); api.call=AsyncMock()
+        q=asyncio.Queue()
+        url='https://x.com/jeremybtc/status/2134186592906739870/'
+        preview=bot.PostPreview(url,'Jeremy','It’s official\n\nThe real post.',structured=True)
+        await q.put(({'chat':{'id':-1},'message_id':12},url))
+        with patch('bot.fetch_preview',return_value=preview), patch('bot.download') as video:
+            task=asyncio.create_task(bot.worker(api,q))
+            try:
+                await asyncio.wait_for(q.join(),timeout=5)
+            finally:
+                task.cancel()
+                await asyncio.gather(task,return_exceptions=True)
+        video.assert_not_called()
+        method,data=api.call.await_args.args
+        self.assertEqual(method,'sendMessage')
+        self.assertIn(preview.body,data['text'])
+        self.assertEqual(json.loads(data['link_preview_options']),{'is_disabled':True})
+
     async def test_full_note_fits_below_the_video(self):
         from x_post_ytdlp import original_note
         text = 'Intro\n\n' + 'a' * 815 + '\n\nLast paragraph.'
