@@ -1,8 +1,8 @@
 # Meme Relay Bot
 
-**Self-hosted Telegram bot that replies to supported public video links with MP4 files.** Supports Instagram, TikTok and X, with Docker Compose and native Python deployment. A chat allowlist limits downloads to configured chats. Availability depends on upstream platforms; download and share only content you have permission to use.
+**Self-hosted Telegram bot for public videos and post previews.** Replies with MP4 or a formatted preview for supported Instagram, TikTok and X links. A chat allowlist limits processing to configured chats. Availability depends on upstream platforms; download and share only content you have permission to use.
 
-Киньте посилання на публічне відео з Instagram, TikTok або X у групу Telegram. Бот завантажить відео й відповість MP4-файлом на ваше повідомлення. Завантаження запускається автоматично. Бот також працює в дозволених приватних чатах.
+Киньте посилання на публічне відео або пост з Instagram, TikTok чи X у Telegram. Бот відповість MP4 для відео або прев’ю поста з доступним текстом і посиланням на оригінал. Бот також працює в дозволених приватних чатах.
 
 ## 1. Підготуйте бота в Telegram
 
@@ -72,7 +72,7 @@ python3 -m venv .venv
 1. Напишіть у групі `/chatid@ІМʼЯ_БОТА`, підставивши ім’я свого бота. Він відповість числовим ID, наприклад `-1001234567890`.
 2. Запишіть цей ID у `.env` як `ALLOWED_CHAT_IDS=-1001234567890`. Для кількох груп або приватних чатів перелічіть ID через кому. У груп від’ємні ID, у користувачів додатні. З порожнім списком бот відповідає на `/chatid` у групі, а завантаження стануть доступні після додавання ID.
 3. Застосуйте зміни. Для Docker виконайте `docker compose up -d --force-recreate`. На Windows перезапустіть `start.bat`. На Linux без Docker перезапустіть процес Python.
-4. Киньте в групу публічний TikTok, Instagram Reel або допис X із відео. Бот має відповісти відеофайлом на це повідомлення.
+4. Киньте в групу публічний Reel і окремо пост із фото чи текстовий пост X. Очікуйте MP4 для Reel та форматовану відповідь на пост у тій самій темі.
 
 ## Якщо бот не відповідає
 
@@ -116,6 +116,8 @@ bash scripts/deploy-main.sh
 
 ## Що бот підтримує
 
+- Прев’ю постів: Instagram /p/, TikTok /photo/ і короткі посилання Instagram/TikTok на пости, а також X/Twitter status. Відповідь містить платформу, автора й уривок тексту, якщо вони публічно доступні, та посилання «Відкрити оригінал». Якщо платформа не показує метадані, залишається посилання. Фото й каруселі не завантажуються окремо; картинка може з’явитися у стандартному прев’ю Telegram.
+
 - Посилання на публічні відео з Instagram (Reel, Post, TV та короткі посилання), TikTok і X/Twitter. Бот знаходить їх у тексті, підписах до медіа й прихованих гіперпосиланнях. До трьох унікальних підтримуваних посилань на повідомлення. Для каруселі обробляється перший елемент, якщо це відео.
 - Вхідне відео до 60 хвилин і 180 МБ. Бот готує MP4 зі звуком, якщо він є в оригіналі. За потреби ролики до 5 хвилин перекодовуються до 720p. Довші сумісні файли можуть ділитися на частини до 49 МБ.
 - Два паралельні завантаження і черга до 20 посилань. Тимчасові файли прибираються після обробки. Після перезапуску незавершені завдання з черги можуть бути втрачені.
@@ -123,4 +125,4 @@ bash scripts/deploy-main.sh
 
 ## Тести
 
-У середовищі, де встановлені залежності, виконайте `python -m unittest -v test_bot.py`. Для тестів обробки відео потрібні FFmpeg і FFprobe.
+У середовищі, де встановлені залежності, виконайте `python -m unittest -v`. Для тестів обробки відео потрібні FFmpeg і FFprobe. Тести прев’ю використовують підставні відповіді без Telegram-токена.

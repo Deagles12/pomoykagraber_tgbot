@@ -1,4 +1,4 @@
-"""Private group video relay. Python 3.10+, HTTPX, yt-dlp, FFmpeg."""
+"""Private group video relay and public post previews."""
 import asyncio
 import json
 import logging
@@ -8,6 +8,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
+from html import escape
+from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -26,6 +29,8 @@ IG_SHARE_PATH = re.compile(r'/share/(?:(?:reel|p)/)?[A-Za-z0-9_-]+/?')
 TT = {'tiktok.com', 'www.tiktok.com', 'm.tiktok.com'}
 SHORT = {'vm.tiktok.com', 'vt.tiktok.com'}
 X_HOSTS = {'x.com', 'www.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'}
+PHOTO_PATH = re.compile(r'/@[A-Za-z0-9_.-]+/photo/\d+/?')
+MAX_PREVIEW_BYTES = 384 * 1024
 
 
 class RelayError(Exception):
@@ -44,7 +49,7 @@ def normalize_url(raw):
         path = p.path
         if host in IG and (re.fullmatch(r'/(?:reel|reels|p|tv)/[A-Za-z0-9_-]+/?', path) or IG_SHARE_PATH.fullmatch(path)):
             host = 'www.instagram.com'
-        elif host in TT and (re.fullmatch(r'/@[A-Za-z0-9_.-]+/video/\d+/?', path) or re.fullmatch(r'/t/[A-Za-z0-9_-]+/?', path)):
+        elif host in TT and (re.fullmatch(r'/@[A-Za-z0-9_.-]+/video/\d+/?', path) or PHOTO_PATH.fullmatch(path) or re.fullmatch(r'/t/[A-Za-z0-9_-]+/?', path)):
             host = 'www.tiktok.com'
         elif host in SHORT and re.fullmatch(r'/[A-Za-z0-9_-]+/?', path):
             pass
@@ -72,6 +77,154 @@ def extract_links(message):
                 end = start + e['length'] * 2
                 urls.append(encoded[start:end].decode('utf-16-le', errors='ignore'))
     return list(dict.fromkeys(u for raw in urls if (u := normalize_url(raw))))[:3]
+
+
+def platform(url):
+    host = urlsplit(url).hostname
+    return 'Instagram' if host in IG else 'X' if host in X_HOSTS else 'TikTok'
+
+
+def can_preview(url):
+    host, path = urlsplit(url).hostname, urlsplit(url).path
+    if host in IG:
+        return path.startswith('/p/') or bool(IG_SHARE_PATH.fullmatch(path))
+    if host in X_HOSTS:
+        return '/video/' not in path
+    return host in SHORT or path.startswith('/t/') or bool(PHOTO_PATH.fullmatch(path))
+
+
+@dataclass(frozen=True)
+class PostPreview:
+    url: str
+    author: str = ''
+    body: str = ''
+
+
+class PreviewParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.meta = {}
+        self.quote = []
+        self.in_quote = False
+        self.in_para = False
+        self.ignored = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ('script', 'style'):
+            self.ignored = True
+        elif tag == 'meta':
+            data = dict(attrs)
+            key = data.get('property') or data.get('name')
+            value = data.get('content')
+            if key and value:
+                self.meta.setdefault(key.lower(), value)
+        elif tag == 'blockquote':
+            self.in_quote = True
+        elif tag == 'p' and self.in_quote:
+            self.in_para = True
+        elif tag == 'br' and self.in_para:
+            self.quote.append('\n')
+
+    def handle_endtag(self, tag):
+        if tag in ('script', 'style'):
+            self.ignored = False
+        elif tag == 'p' and self.in_para:
+            self.in_para = False
+            self.quote.append('\n\n')
+        elif tag == 'blockquote':
+            self.in_quote = self.in_para = False
+
+    def handle_data(self, data):
+        if self.in_para and not self.ignored:
+            self.quote.append(data)
+
+
+def read_preview_body(response):
+    # For a streamed response, reject compression instead of decoding an unbounded body.
+    if response.headers.get('content-encoding', 'identity').lower() != 'identity':
+        return b''
+    buf = bytearray()
+    for chunk in response.iter_bytes(chunk_size=8192):
+        buf.extend(chunk[:MAX_PREVIEW_BYTES - len(buf)])
+        if len(buf) >= MAX_PREVIEW_BYTES:
+            break
+    return bytes(buf)
+
+
+def fetch_preview(url, client=None):
+    """Read public metadata only. Redirects must remain on the submitted platform."""
+    if normalize_url(url) != url:
+        raise RelayError('Непідтримуване посилання.')
+    if client is None:
+        with httpx.Client(timeout=7, trust_env=False) as session:
+            return fetch_preview(url, session)
+    source = url
+    headers = {'Accept-Encoding': 'identity'}
+    try:
+        if platform(url) == 'X':
+            with client.stream('GET', 'https://publish.twitter.com/oembed',
+                               params={'url': url, 'omit_script': 'true', 'dnt': 'true'},
+                               headers=headers, follow_redirects=False) as resp:
+                if resp.status_code == 200:
+                    data = json.loads(read_preview_body(resp))
+                    if isinstance(data, dict):
+                        parser = PreviewParser()
+                        parser.feed(data.get('html') if isinstance(data.get('html'), str) else '')
+                        author = data.get('author_name')
+                        return PostPreview(url, author if isinstance(author, str) else '', ''.join(parser.quote).strip())
+        visited = set()
+        for _ in range(4):
+            if url in visited:
+                break
+            visited.add(url)
+            with client.stream('GET', url, headers=headers, follow_redirects=False) as resp:
+                nxt = resp.next_request
+                if nxt:
+                    if nxt.url.scheme != 'https':
+                        break
+                    nxt_url = normalize_url(str(nxt.url))
+                    if not nxt_url or platform(nxt_url) != platform(source):
+                        break
+                    url = nxt_url
+                    continue
+                if resp.status_code != 200 or 'text/html' not in resp.headers.get('content-type', '').lower():
+                    break
+                parser = PreviewParser()
+                parser.feed(read_preview_body(resp).decode(resp.encoding or 'utf-8', errors='replace'))
+                meta = parser.meta
+                author = meta.get('author') or meta.get('twitter:creator') or ''
+                body = meta.get('og:description') or meta.get('twitter:description') or ''
+                title = meta.get('og:title', '')
+                if platform(url) == 'Instagram':
+                    if not author and title.endswith(' on Instagram'):
+                        author = title.removesuffix(' on Instagram')
+                    match = re.search(r'likes?,\s*\d[\d,.]* comments?\s*[-–—]\s*(.+?):\s*["“](.*)["”]\s*$', body, re.I | re.S)
+                    if match:
+                        author = author or match[1]
+                        body = match[2]
+                if body and re.match(r'(?i)^(log in|sign up|watch the latest|see instagram photos and videos)', body.strip()):
+                    body = ''
+                return PostPreview(url, author, body)
+    except (httpx.HTTPError, ValueError, LookupError):
+        pass
+    return PostPreview(url)
+
+
+def clip_text(value, limit):
+    value = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]', '', value)
+    value = re.sub(r'\n{3,}', '\n\n', '\n'.join(line.strip() for line in value.splitlines()).strip())
+    data = value.encode('utf-16-le', errors='ignore')
+    return value if len(data) <= limit * 2 else data[:(limit - 1) * 2].decode('utf-16-le', errors='ignore').rstrip() + '…'
+
+
+def format_preview(post):
+    label = f'<b>{platform(post.url)}</b>'
+    author = ' '.join(clip_text(post.author, 110).split())
+    if author:
+        label += f' · {escape(author)}'
+    body = clip_text(post.body, 1700)
+    link = f'<a href="{escape(post.url, quote=True)}">Відкрити оригінал</a>'
+    return '\n\n'.join(part for part in (label, escape(body, quote=False), link) if part)
 
 
 def run(args, timeout):
@@ -202,6 +355,11 @@ class Telegram:
     async def reply(self, message, text):
         await self.call('sendMessage', {**self.reply_data(message), 'text': text, 'disable_notification': 'true'})
 
+    async def post_preview(self, message, post):
+        await self.call('sendMessage', {**self.reply_data(message), 'text': format_preview(post), 'parse_mode': 'HTML',
+                                        'link_preview_options': json.dumps({'url': post.url}),
+                                        'disable_notification': 'true'})
+
     async def video(self, message, path, url, part=None):
         host = urlsplit(url).hostname
         if host in IG:
@@ -233,7 +391,18 @@ async def worker(api, queue):
         message, url = await queue.get()
         try:
             with tempfile.TemporaryDirectory(prefix='meme-relay-') as temp:
-                paths = await asyncio.to_thread(download, url, Path(temp))
+                paths = ()
+                if not PHOTO_PATH.fullmatch(urlsplit(url).path):
+                    try:
+                        paths = await asyncio.to_thread(download, url, Path(temp))
+                    except RelayError:
+                        if not can_preview(url):
+                            raise
+                if not paths:
+                    post = await asyncio.to_thread(fetch_preview, url)
+                    await api.post_preview(message, post)
+                    LOG.info('Post preview delivered')
+                    continue
                 for index, path in enumerate(paths, 1):
                     part = f'{index}/{len(paths)}' if len(paths) > 1 else None
                     await api.video(message, path, url, part=part)
