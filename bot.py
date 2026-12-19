@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from html import escape
 from html.parser import HTMLParser
 from pathlib import Path
@@ -36,6 +36,7 @@ MAX_PREVIEW_BYTES = 2 * 1024 * 1024
 MAX_IMAGE_SOURCE = 14_000_000
 MAX_POST_SOURCE = 200_000_000
 MAX_POST_ITEMS = 20
+MAX_INFO_JSON = 4 * 1024 * 1024
 CDN_SUFFIXES = {
     'Instagram': ('cdninstagram.com', 'fbcdn.net'),
     'TikTok': ('tiktokcdn.com', 'tiktokcdn-us.com', 'tiktokv.com', 'tiktokcdn-eu.com',
@@ -494,13 +495,54 @@ def resolve_instagram_share(url, client):
     raise RelayError(error)
 
 
+def yt_dlp_command(url, folder, *options):
+    return [sys.executable, '-m', 'yt_dlp', '--ignore-config', '--no-playlist', '--playlist-items', '1',
+            '--no-progress', '--no-warnings', '--no-cache-dir', '--socket-timeout', '20', '--retries', '1',
+            '--fragment-retries', '1', '--write-info-json', *options,
+            '-o', str(folder / 'source.%(ext)s'), '--', url]
+
+
+def merge_video_text(post, folder):
+    """Recover original text even when the public HTML only gives a login page."""
+    info = folder / 'source.info.json'
+    try:
+        with info.open('rb') as f:
+            raw = f.read(MAX_INFO_JSON + 1)
+        if len(raw) > MAX_INFO_JSON:
+            return post
+        data = json.loads(raw)
+    except (OSError, ValueError, RecursionError):
+        return post
+    if not isinstance(data, dict):
+        return post
+    text = data.get('description')
+    text = text.strip() if isinstance(text, str) else ''
+    author = next((v.strip() for k in ('uploader', 'channel', 'creator')
+                   if isinstance(v := data.get(k), str) and v.strip()), '')
+    # An extractor's title may be a truncated or generated headline; never substitute it for the post.
+    return replace(post, body=text if len(text) > len(post.body) else post.body,
+                   author=post.author or author)
+
+
+def complete_direct_video_text(post, folder):
+    if post.body:
+        return post
+    try:
+        run(yt_dlp_command(post.url, folder, '--skip-download', '--socket-timeout', '7', '--retries', '0'), 18)
+    except RelayError:
+        pass
+    return merge_video_text(post, folder)
+
+
 def download(url, folder):
     if normalize_url(url) != url:
         raise RelayError('Непідтримуване посилання.')
     if urlsplit(url).hostname in IG and IG_SHARE_PATH.fullmatch(urlsplit(url).path):
         with httpx.Client(timeout=10, trust_env=False) as client:
             url = resolve_instagram_share(url, client)
-    args = [sys.executable, '-m', 'yt_dlp', '--ignore-config', '--no-playlist', '--playlist-items', '1', '--no-progress', '--no-warnings', '--no-cache-dir', '--socket-timeout', '20', '--retries', '1', '--fragment-retries', '1', '--max-filesize', str(MAX_SOURCE_BYTES), '--match-filter', f'duration <=? {MAX_DURATION}', '-f', 'bv*[height<=1280]+ba/b[height<=1280]/b', '--merge-output-format', 'mp4', '-o', str(folder / 'source.%(ext)s'), '--', url]
+    args = yt_dlp_command(url, folder, '--max-filesize', str(MAX_SOURCE_BYTES),
+                          '--match-filter', f'duration <=? {MAX_DURATION}',
+                          '-f', 'bv*[height<=1280]+ba/b[height<=1280]/b', '--merge-output-format', 'mp4')
     try:
         run(args, 180)
     except RelayError as exc:
@@ -653,7 +695,7 @@ class Telegram:
                     if kind == 'video':
                         entry['supports_streaming'] = True
                     if index == offset == 0:
-                        entry.update(caption=caption, parse_mode='HTML')
+                        entry.update(caption=caption, parse_mode='HTML', show_caption_above_media=False)
                     entries.append(entry)
                 if len(batch) == 1:
                     fields = {k: str(v).lower() if isinstance(v, bool) else v for k,v in entries[0].items()
@@ -702,6 +744,8 @@ async def worker(api, queue):
                 if post and post.media and (post.structured or photo_post or any(x.kind == 'video' for x in post.media)):
                     media, missed = await asyncio.to_thread(prepare_post_media, post, folder)
                 if media:
+                    if not post.body and any(kind == 'video' for kind, _ in media):
+                        post = await asyncio.to_thread(complete_direct_video_text, post, folder)
                     await api.post_media(message, post, media, missed)
                     LOG.info('Post media delivered')
                     continue
@@ -712,6 +756,8 @@ async def worker(api, queue):
                     except RelayError:
                         if not can_preview(url) and not post.body:
                             raise
+                if paths:
+                    post = await asyncio.to_thread(merge_video_text, post, folder)
                 if paths and post and post.body:
                     await api.post_media(message, post, tuple(('video', path) for path in paths))
                     LOG.info('Video post delivered')

@@ -86,6 +86,41 @@ class MediaDiscovery(unittest.TestCase):
 
 
 class AlbumDelivery(unittest.IsolatedAsyncioTestCase):
+    async def test_x_video_uses_downloader_text_when_page_has_none(self):
+        api=AsyncMock()
+        q=asyncio.Queue()
+        url='https://x.com/stefan_3d_ai/status/2132073866931712415/'
+        def downloaded(_url, folder):
+            (folder / 'source.info.json').write_text(json.dumps({
+                'description':'First paragraph.\n\nSecond paragraph <3', 'uploader':'Stefan 3D AI',
+                'title':'Short title'}),encoding='utf-8')
+            return (folder / 'telegram.mp4',)
+        await q.put(({'message_id':91},url))
+        with patch('bot.fetch_preview',return_value=bot.PostPreview(url)), patch('bot.download',side_effect=downloaded):
+            task=asyncio.create_task(bot.worker(api,q))
+            try:
+                await asyncio.wait_for(q.join(),timeout=5)
+            finally:
+                task.cancel()
+                await asyncio.gather(task,return_exceptions=True)
+        api.post_media.assert_awaited_once()
+        args=api.post_media.await_args.args
+        self.assertEqual(args[1].body,'First paragraph.\n\nSecond paragraph <3')
+        self.assertEqual(args[1].author,'Stefan 3D AI')
+        api.video.assert_not_awaited()
+
+    async def test_single_video_caption_lives_below_media(self):
+        api=bot.Telegram('fake',None); api.call=AsyncMock()
+        message={'chat':{'id':-1},'message_id':33}
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/'a.mp4'; p.write_bytes(b'video')
+            await api.post_media(message,bot.PostPreview('https://x.com/dee/status/12/',body='Text'),(('video',p),))
+        method,data,files=api.call.call_args.args
+        self.assertEqual(method,'sendVideo')
+        self.assertEqual(data['show_caption_above_media'],'false')
+        self.assertIn('Text',data['caption'])
+        self.assertIn('video',files)
+
     async def test_worker_replies_with_album_without_old_video_download(self):
         api=AsyncMock()
         q=asyncio.Queue()
